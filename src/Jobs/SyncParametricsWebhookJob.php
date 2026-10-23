@@ -18,6 +18,8 @@ class SyncParametricsWebhookJob implements ShouldQueue, ShouldBeUnique
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
+    public $timeout = 300;
+
     protected $data;
 
     /**
@@ -47,6 +49,7 @@ class SyncParametricsWebhookJob implements ShouldQueue, ShouldBeUnique
      */
     public function handle()
     {
+        @ini_set('memory_limit', '512M');
         $data = $this->data;
         $isFullSync = isset($data['is_full_sync']) && $data['is_full_sync'];
 
