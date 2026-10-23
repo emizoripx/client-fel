@@ -31,6 +31,9 @@ class SyncParametricsCommand extends Command
      */
     public function handle()
     {
+        @ini_set('memory_limit', '512M');
+        @set_time_limit(0);
+
         $companyId = $this->option('company');
         $isFullSync = $this->option('full');
 
