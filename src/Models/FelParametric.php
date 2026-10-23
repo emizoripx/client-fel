@@ -15,6 +15,7 @@ use EmizorIpx\ClientFel\Utils\TypeParametrics;
 use Carbon\Carbon;
 use DateTime;
 use EmizorIpx\ClientFel\Models\Parametric\FelRoomType;
+use Illuminate\Support\Facades\DB;
 
 class FelParametric
 {
@@ -638,263 +639,389 @@ class FelParametric
         }
     }
 
+    public static function batchUpdate($modelClass, array $rows, array $fields)
+    {
+        if (empty($rows)) {
+            return 0;
+        }
+
+        $count = 0;
+        foreach (array_chunk($rows, 250) as $chunk) {
+            $ids = array_column($chunk, 'id');
+            $cases = [];
+            $bindings = [];
+
+            foreach ($fields as $field) {
+                $caseSql = "{$field} = CASE id ";
+                foreach ($chunk as $row) {
+                    if (array_key_exists($field, $row)) {
+                        $caseSql .= "WHEN ? THEN ? ";
+                        $bindings[] = $row['id'];
+                        $bindings[] = $row[$field];
+                    }
+                }
+                $caseSql .= "ELSE {$field} END";
+                $cases[] = $caseSql;
+            }
+
+            $sql = "UPDATE " . (new $modelClass)->getTable() . " SET " . implode(', ', $cases) . " WHERE id IN (" . implode(',', array_fill(0, count($ids), '?')) . ")";
+            $bindings = array_merge($bindings, $ids);
+
+            \DB::update($sql, $bindings);
+            $count += count($chunk);
+        }
+
+        return $count;
+    }
+
     public static function saveParametrics($type, $company_id, $data, $is_full_sync = false){
         $stats = ['upserted' => 0, 'deleted' => 0, 'unlinked' => 0];
-        \Log::info("DATA EN SAVE: ", $data);
+        $totalReceived = is_array($data) ? count($data) : 0;
+        \Log::info("SYNC_PARAMETRICS: Procesando $type para empresa [$company_id]. Registros recibidos: $totalReceived.");
+
         try {
-            if ($type === TypeParametrics::PRODUCTOS_SIN) {
-                $existing = SINProduct::where('company_id', $company_id)->get()->keyBy(function($i) { return $i->codigo . '_' . $i->codigoActividad; });
-                $toInsert = []; $toUpdate = []; $toDelete = [];
-                $incomingKeys = [];
-                foreach ($data as $d) {
-                    $key = $d['codigo'] . '_' . $d['codigoActividad'];
-                    $incomingKeys[$key] = true;
-                    if (isset($d['isActive']) && $d['isActive'] == false) {
-                        $toDelete[] = ['codigo' => $d['codigo'], 'codigoActividad' => $d['codigoActividad']];
-                    } else {
-                        $incomingUpdatedAt = isset($d['updated_at']) && !empty($d['updated_at']) ? Carbon::parse($d['updated_at'])->setTimezone('America/La_Paz')->toDateTimeString() : null;
-                        if ($existing->has($key)) {
-                            if ($existing[$key]->descripcion != $d['descripcion'] || ($incomingUpdatedAt && $existing[$key]->updated_at != $incomingUpdatedAt)) {
-                                $toUpdate[] = [
-                                    'id' => $existing[$key]->id,
+            \DB::transaction(function() use ($type, $company_id, $data, $is_full_sync, &$stats) {
+                if ($type === TypeParametrics::PRODUCTOS_SIN) {
+                    $existing = SINProduct::where('company_id', $company_id)
+                        ->select('id', 'codigo', 'codigoActividad', 'descripcion', 'updated_at')
+                        ->get()
+                        ->keyBy(function($i) { return (string)$i->codigo . '_' . (string)$i->codigoActividad; });
+                    $toInsert = []; $toUpdate = []; $toDelete = [];
+                    $incomingKeys = [];
+                    foreach ($data as $d) {
+                        $key = (string)$d['codigo'] . '_' . (string)$d['codigoActividad'];
+                        $incomingKeys[$key] = true;
+                        if (isset($d['isActive']) && $d['isActive'] == false) {
+                            $toDelete[] = ['codigo' => (string)$d['codigo'], 'codigoActividad' => (string)$d['codigoActividad']];
+                        } else {
+                            $incomingUpdatedAt = isset($d['updated_at']) && !empty($d['updated_at']) ? Carbon::parse($d['updated_at'])->setTimezone('America/La_Paz')->toDateTimeString() : null;
+                            if ($existing->has($key)) {
+                                if ($existing[$key]->descripcion != $d['descripcion'] || ($incomingUpdatedAt && $existing[$key]->updated_at != $incomingUpdatedAt)) {
+                                    $toUpdate[] = [
+                                        'id' => $existing[$key]->id,
+                                        'descripcion' => $d['descripcion'],
+                                        'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
+                                    ];
+                                }
+                            } else {
+                                $toInsert[] = [
+                                    'company_id' => $company_id, 
+                                    'codigo' => (string)$d['codigo'], 
+                                    'codigoActividad' => (string)$d['codigoActividad'],
                                     'descripcion' => $d['descripcion'],
+                                    'created_at' => Carbon::now('America/La_Paz')->toDateTimeString(),
                                     'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
                                 ];
                             }
+                        }
+                    }
+                    if ($is_full_sync && count($data) > 0) {
+                        foreach ($existing as $key => $e) {
+                            if (!isset($incomingKeys[$key])) {
+                                $toDelete[] = ['codigo' => (string)$e->codigo, 'codigoActividad' => (string)$e->codigoActividad];
+                            }
+                        }
+                    }
+
+                    if (!empty($toDelete)) {
+                        $toDelete = array_unique($toDelete, SORT_REGULAR);
+                        $groupedByActividad = [];
+                        $allCodigos = [];
+                        foreach ($toDelete as $d) {
+                            $groupedByActividad[$d['codigoActividad']][] = $d['codigo'];
+                            $allCodigos[] = $d['codigo'];
+                        }
+
+                        foreach ($groupedByActividad as $codAct => $codigos) {
+                            foreach (array_chunk($codigos, 500) as $chunkCodigos) {
+                                SINProduct::where('company_id', $company_id)
+                                    ->where('codigoActividad', $codAct)
+                                    ->whereIn('codigo', $chunkCodigos)
+                                    ->delete();
+                            }
+                        }
+
+                        $allCodigos = array_unique($allCodigos);
+                        foreach (array_chunk($allCodigos, 500) as $chunkCodigos) {
+                            $stats['unlinked'] += \EmizorIpx\ClientFel\Models\FelSyncProduct::where('company_id', $company_id)
+                                ->whereIn('codigo_producto_sin', $chunkCodigos)
+                                ->update(['codigo_producto_sin' => null]);
+                        }
+
+                        $stats['deleted'] += count($toDelete);
+                    }
+
+                    if (!empty($toInsert)) {
+                        foreach (array_chunk($toInsert, 500) as $chunk) { 
+                            SINProduct::insert($chunk); 
+                        }
+                        $stats['upserted'] += count($toInsert);
+                    }
+
+                    if (!empty($toUpdate)) {
+                        $stats['upserted'] += static::batchUpdate(SINProduct::class, $toUpdate, ['descripcion', 'updated_at']);
+                    }
+
+                } elseif ($type === TypeParametrics::LEYENDAS) {
+                    $existing = FelCaption::where('company_id', $company_id)
+                        ->select('id', 'codigo', 'codigoActividad', 'descripcion', 'updated_at')
+                        ->get()
+                        ->keyBy(function($i) { return (string)$i->codigo . '_' . (string)$i->codigoActividad; });
+                    $toInsert = []; $toUpdate = []; $toDelete = [];
+                    $incomingKeys = [];
+                    foreach ($data as $d) {
+                        $key = (string)$d['codigo'] . '_' . (string)$d['codigoActividad'];
+                        $incomingKeys[$key] = true;
+                        if (isset($d['isActive']) && $d['isActive'] == false) {
+                            $toDelete[] = ['codigo' => (string)$d['codigo'], 'codigoActividad' => (string)$d['codigoActividad']];
                         } else {
-                            $toInsert[] = [
-                                'company_id' => $company_id, 'codigo' => $d['codigo'], 'codigoActividad' => $d['codigoActividad'],
-                                'descripcion' => $d['descripcion'],
-                                'created_at' => Carbon::now('America/La_Paz')->toDateTimeString(),
-                                'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
-                            ];
-                        }
-                    }
-                }
-                if ($is_full_sync && count($data) > 0) {
-                    foreach ($existing as $key => $e) {
-                        if (!isset($incomingKeys[$key])) {
-                            $toDelete[] = ['codigo' => $e->codigo, 'codigoActividad' => $e->codigoActividad];
-                        }
-                    }
-                }
-
-                if (!empty($toDelete)) {
-                    $toDelete = array_unique($toDelete, SORT_REGULAR);
-                    foreach($toDelete as $d) {
-                        SINProduct::where('company_id', $company_id)->where('codigo', $d['codigo'])->where('codigoActividad', $d['codigoActividad'])->delete();
-                        \EmizorIpx\ClientFel\Models\FelSyncProduct::where('company_id', $company_id)->where('codigo_producto_sin', $d['codigo'])->update(['codigo_producto_sin' => null]);
-                        $stats['deleted']++;
-                    }
-                }
-                if (!empty($toInsert)) {
-                    foreach (array_chunk($toInsert, 500) as $chunk) { SINProduct::insert($chunk); }
-                    $stats['upserted'] += count($toInsert);
-                }
-                foreach ($toUpdate as $up) { SINProduct::where('id', $up['id'])->update(['descripcion' => $up['descripcion'], 'updated_at' => $up['updated_at']]); $stats['upserted']++; }
-
-            } elseif ($type === TypeParametrics::LEYENDAS) {
-                $existing = FelCaption::where('company_id', $company_id)->get()->keyBy(function($i) { return $i->codigo . '_' . $i->codigoActividad; });
-                $toInsert = []; $toUpdate = []; $toDelete = [];
-                $incomingKeys = [];
-                foreach ($data as $d) {
-                    $key = $d['codigo'] . '_' . $d['codigoActividad'];
-                    $incomingKeys[$key] = true;
-                    if (isset($d['isActive']) && $d['isActive'] == false) {
-                        $toDelete[] = ['codigo' => $d['codigo'], 'codigoActividad' => $d['codigoActividad']];
-                    } else {
-                        $incomingUpdatedAt = isset($d['updated_at']) && !empty($d['updated_at']) ? Carbon::parse($d['updated_at'])->setTimezone('America/La_Paz')->toDateTimeString() : null;
-                        if ($existing->has($key)) {
-                            if ($existing[$key]->descripcion != $d['descripcion'] || ($incomingUpdatedAt && $existing[$key]->updated_at != $incomingUpdatedAt)) {
-                                $toUpdate[] = [
-                                    'id' => $existing[$key]->id,
+                            $incomingUpdatedAt = isset($d['updated_at']) && !empty($d['updated_at']) ? Carbon::parse($d['updated_at'])->setTimezone('America/La_Paz')->toDateTimeString() : null;
+                            if ($existing->has($key)) {
+                                if ($existing[$key]->descripcion != $d['descripcion'] || ($incomingUpdatedAt && $existing[$key]->updated_at != $incomingUpdatedAt)) {
+                                    $toUpdate[] = [
+                                        'id' => $existing[$key]->id,
+                                        'descripcion' => $d['descripcion'],
+                                        'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
+                                    ];
+                                }
+                            } else {
+                                $toInsert[] = [
+                                    'company_id' => $company_id, 
+                                    'codigo' => (string)$d['codigo'], 
+                                    'codigoActividad' => (string)$d['codigoActividad'],
                                     'descripcion' => $d['descripcion'],
+                                    'created_at' => Carbon::now('America/La_Paz')->toDateTimeString(),
                                     'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
                                 ];
                             }
+                        }
+                    }
+
+                    if ($is_full_sync && count($data) > 0) {
+                        foreach ($existing as $key => $e) {
+                            if (!isset($incomingKeys[$key])) {
+                                $toDelete[] = ['codigo' => (string)$e->codigo, 'codigoActividad' => (string)$e->codigoActividad];
+                            }
+                        }
+                    }
+
+                    if (!empty($toDelete)) {
+                        $toDelete = array_unique($toDelete, SORT_REGULAR);
+                        $groupedByActividad = [];
+                        foreach ($toDelete as $d) {
+                            $groupedByActividad[$d['codigoActividad']][] = $d['codigo'];
+                        }
+                        foreach ($groupedByActividad as $codAct => $codigos) {
+                            foreach (array_chunk($codigos, 500) as $chunkCodigos) {
+                                FelCaption::where('company_id', $company_id)
+                                    ->where('codigoActividad', $codAct)
+                                    ->whereIn('codigo', $chunkCodigos)
+                                    ->delete();
+                            }
+                        }
+                        $stats['deleted'] += count($toDelete);
+                    }
+                    if (!empty($toInsert)) { 
+                        foreach (array_chunk($toInsert, 500) as $chunk) { 
+                            FelCaption::insert($chunk); 
+                        } 
+                        $stats['upserted'] += count($toInsert); 
+                    }
+                    if (!empty($toUpdate)) {
+                        $stats['upserted'] += static::batchUpdate(FelCaption::class, $toUpdate, ['descripcion', 'updated_at']);
+                    }
+
+                } elseif ($type === TypeParametrics::ACTIVIDADES) {
+                    $existing = FelActivity::where('company_id', $company_id)
+                        ->select('id', 'codigo', 'descripcion', 'tipoActividad', 'updated_at')
+                        ->get()
+                        ->keyBy(function($i) { return (string)$i->codigo; });
+                    $toInsert = []; $toUpdate = []; $toDelete = [];
+                    $incomingKeys = [];
+                    foreach ($data as $d) {
+                        $codigoStr = (string)$d['codigo'];
+                        $incomingKeys[$codigoStr] = true;
+                        if (isset($d['isActive']) && $d['isActive'] == false) {
+                            $toDelete[] = $codigoStr;
                         } else {
-                            $toInsert[] = [
-                                'company_id' => $company_id, 'codigo' => $d['codigo'], 'codigoActividad' => $d['codigoActividad'],
-                                'descripcion' => $d['descripcion'],
-                                'created_at' => Carbon::now('America/La_Paz')->toDateTimeString(),
-                                'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
-                            ];
-                        }
-                    }
-                }
-
-                if ($is_full_sync && count($data) > 0) {
-                    foreach ($existing as $key => $e) {
-                        if (!isset($incomingKeys[$key])) {
-                            $toDelete[] = ['codigo' => $e->codigo, 'codigoActividad' => $e->codigoActividad];
-                        }
-                    }
-                }
-
-                if (!empty($toDelete)) {
-                    foreach($toDelete as $d) {
-                        FelCaption::where('company_id', $company_id)->where('codigo', $d['codigo'])->where('codigoActividad', $d['codigoActividad'])->delete();
-                        $stats['deleted']++;
-                    }
-                }
-                if (!empty($toInsert)) { foreach (array_chunk($toInsert, 500) as $chunk) { FelCaption::insert($chunk); } $stats['upserted'] += count($toInsert); }
-                foreach ($toUpdate as $up) { FelCaption::where('id', $up['id'])->update(['descripcion' => $up['descripcion'], 'updated_at' => $up['updated_at']]); $stats['upserted']++; }
-
-            } elseif ($type === TypeParametrics::ACTIVIDADES) {
-                $existing = FelActivity::where('company_id', $company_id)->get()->keyBy('codigo');
-                $toInsert = []; $toUpdate = []; $toDelete = [];
-                $incomingKeys = [];
-                foreach ($data as $d) {
-                    $key = $d['codigo'];
-                    $incomingKeys[$key] = true;
-                    if (isset($d['isActive']) && $d['isActive'] == false) {
-                        $toDelete[] = $d['codigo'];
-                    } else {
-                        $incomingUpdatedAt = isset($d['updated_at']) && !empty($d['updated_at']) ? Carbon::parse($d['updated_at'])->setTimezone('America/La_Paz')->toDateTimeString() : null;
-                        if ($existing->has($key)) {
-                            if ($existing[$key]->descripcion != $d['descripcion'] || $existing[$key]->tipoActividad != $d['tipoActividad'] || ($incomingUpdatedAt && $existing[$key]->updated_at != $incomingUpdatedAt)) {
-                                $toUpdate[] = [
-                                    'id' => $existing[$key]->id,
-                                    'descripcion' => $d['descripcion'],
+                            $incomingUpdatedAt = isset($d['updated_at']) && !empty($d['updated_at']) ? Carbon::parse($d['updated_at'])->setTimezone('America/La_Paz')->toDateTimeString() : null;
+                            if ($existing->has($codigoStr)) {
+                                if ($existing[$codigoStr]->descripcion != $d['descripcion'] || $existing[$codigoStr]->tipoActividad != $d['tipoActividad'] || ($incomingUpdatedAt && $existing[$codigoStr]->updated_at != $incomingUpdatedAt)) {
+                                    $toUpdate[] = [
+                                        'id' => $existing[$codigoStr]->id,
+                                        'descripcion' => $d['descripcion'],
+                                        'tipoActividad' => $d['tipoActividad'],
+                                        'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
+                                    ];
+                                }
+                            } else {
+                                $toInsert[] = [
+                                    'company_id' => $company_id, 
+                                    'codigo' => $codigoStr, 
                                     'tipoActividad' => $d['tipoActividad'],
+                                    'descripcion' => $d['descripcion'],
+                                    'created_at' => Carbon::now('America/La_Paz')->toDateTimeString(),
                                     'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
                                 ];
                             }
+                        }
+                    }
+
+                    if ($is_full_sync && count($data) > 0) {
+                        foreach ($existing as $key => $e) {
+                            if (!isset($incomingKeys[$key])) {
+                                $toDelete[] = (string)$e->codigo;
+                            }
+                        }
+                    }
+
+                    if (!empty($toDelete)) {
+                        $toDelete = array_values(array_unique($toDelete));
+                        \Log::warning("SYNC_PARAMETRICS: Actividades dadas de baja / eliminadas para company [$company_id]: " . implode(', ', $toDelete));
+                        foreach (array_chunk($toDelete, 500) as $chunk) {
+                            FelActivity::where('company_id', $company_id)->whereIn('codigo', $chunk)->delete();
+                            $stats['unlinked'] += \EmizorIpx\ClientFel\Models\FelSyncProduct::where('company_id', $company_id)
+                                ->whereIn('codigo_actividad_economica', $chunk)
+                                ->update(['codigo_actividad_economica' => null, 'codigo_producto_sin' => null]);
+                        }
+                        $stats['deleted'] += count($toDelete);
+                    }
+                    if (!empty($toInsert)) { 
+                        foreach (array_chunk($toInsert, 500) as $chunk) { 
+                            FelActivity::insert($chunk); 
+                        } 
+                        $stats['upserted'] += count($toInsert); 
+                    }
+                    if (!empty($toUpdate)) {
+                        $stats['upserted'] += static::batchUpdate(FelActivity::class, $toUpdate, ['descripcion', 'tipoActividad', 'updated_at']);
+                    }
+
+                } elseif ($type === TypeParametrics::ACTIVIDADES_DOCUMENTO_SECTOR) {
+                    $existing = FelActivityDocumentSector::where('company_id', $company_id)
+                        ->select('id', 'codigoDocumentoSector', 'codigoActividad', 'actividad', 'documentoSector', 'tipoDocumentoSector', 'updated_at')
+                        ->get()
+                        ->keyBy(function($i) { return (string)$i->codigoDocumentoSector . '_' . (string)$i->codigoActividad; });
+                    $toInsert = []; $toUpdate = []; $toDelete = [];
+                    $incomingKeys = [];
+                    foreach ($data as $d) {
+                        $key = (string)$d['codigo'] . '_' . (string)$d['codigoActividad'];
+                        $incomingKeys[$key] = true;
+                        if (isset($d['isActive']) && $d['isActive'] == false) {
+                            $toDelete[] = ['codigo' => (string)$d['codigo'], 'codigoActividad' => (string)$d['codigoActividad']];
                         } else {
-                            $toInsert[] = [
-                                'company_id' => $company_id, 'codigo' => $d['codigo'], 'tipoActividad' => $d['tipoActividad'],
-                                'descripcion' => $d['descripcion'],
-                                'created_at' => Carbon::now('America/La_Paz')->toDateTimeString(),
-                                'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
-                            ];
-                        }
-                    }
-                }
-
-                if ($is_full_sync && count($data) > 0) {
-                    foreach ($existing as $key => $e) {
-                        if (!isset($incomingKeys[$key])) {
-                            $toDelete[] = $e->codigo;
-                        }
-                    }
-                }
-
-                if (!empty($toDelete)) {
-                    $toDelete = array_unique($toDelete);
-                    FelActivity::where('company_id', $company_id)->whereIn('codigo', $toDelete)->delete();
-                    $stats['unlinked'] += \EmizorIpx\ClientFel\Models\FelSyncProduct::where('company_id', $company_id)->whereIn('codigo_actividad_economica', $toDelete)->update(['codigo_actividad_economica' => null, 'codigo_producto_sin' => null]);
-                    $stats['deleted'] += count($toDelete);
-                }
-                if (!empty($toInsert)) { foreach (array_chunk($toInsert, 500) as $chunk) { FelActivity::insert($chunk); } $stats['upserted'] += count($toInsert); }
-                foreach ($toUpdate as $up) { FelActivity::where('id', $up['id'])->update(['descripcion' => $up['descripcion'], 'tipoActividad' => $up['tipoActividad'], 'updated_at' => $up['updated_at']]); $stats['upserted']++; }
-
-            } elseif ($type === TypeParametrics::ACTIVIDADES_DOCUMENTO_SECTOR) {
-                $existing = FelActivityDocumentSector::where('company_id', $company_id)->get()->keyBy(function($i) { return $i->codigoDocumentoSector . '_' . $i->codigoActividad; });
-                $toInsert = []; $toUpdate = []; $toDelete = [];
-                $incomingKeys = [];
-                foreach ($data as $d) {
-                    $key = $d['codigo'] . '_' . $d['codigoActividad'];
-                    $incomingKeys[$key] = true;
-                    if (isset($d['isActive']) && $d['isActive'] == false) {
-                        $toDelete[] = ['codigo' => $d['codigo'], 'codigoActividad' => $d['codigoActividad']];
-                    } else {
-                        $incomingUpdatedAt = isset($d['updated_at']) && !empty($d['updated_at']) ? Carbon::parse($d['updated_at'])->setTimezone('America/La_Paz')->toDateTimeString() : null;
-                        if ($existing->has($key)) {
-                            if ($existing[$key]->actividad != $d['actividad'] || $existing[$key]->documentoSector != $d['descripcion'] || $existing[$key]->tipoDocumentoSector != $d['tipoDocumentoSector'] || ($incomingUpdatedAt && $existing[$key]->updated_at != $incomingUpdatedAt)) {
-                                $toUpdate[] = [
-                                    'id' => $existing[$key]->id,
-                                    'actividad' => $d['actividad'],
-                                    'documentoSector' => $d['descripcion'],
+                            $incomingUpdatedAt = isset($d['updated_at']) && !empty($d['updated_at']) ? Carbon::parse($d['updated_at'])->setTimezone('America/La_Paz')->toDateTimeString() : null;
+                            if ($existing->has($key)) {
+                                if ($existing[$key]->actividad != $d['actividad'] || $existing[$key]->documentoSector != $d['descripcion'] || $existing[$key]->tipoDocumentoSector != $d['tipoDocumentoSector'] || ($incomingUpdatedAt && $existing[$key]->updated_at != $incomingUpdatedAt)) {
+                                    $toUpdate[] = [
+                                        'id' => $existing[$key]->id,
+                                        'actividad' => $d['actividad'],
+                                        'documentoSector' => $d['descripcion'],
+                                        'tipoDocumentoSector' => $d['tipoDocumentoSector'],
+                                        'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
+                                    ];
+                                }
+                            } else {
+                                $toInsert[] = [
+                                    'company_id' => $company_id, 
+                                    'codigoDocumentoSector' => (string)$d['codigo'], 
+                                    'codigoActividad' => (string)$d['codigoActividad'],
+                                    'actividad' => $d['actividad'], 
+                                    'documentoSector' => $d['descripcion'], 
                                     'tipoDocumentoSector' => $d['tipoDocumentoSector'],
+                                    'created_at' => Carbon::now('America/La_Paz')->toDateTimeString(),
                                     'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
                                 ];
                             }
-                        } else {
-                            $toInsert[] = [
-                                'company_id' => $company_id, 'codigoDocumentoSector' => $d['codigo'], 'codigoActividad' => $d['codigoActividad'],
-                                'actividad' => $d['actividad'], 'documentoSector' => $d['descripcion'], 'tipoDocumentoSector' => $d['tipoDocumentoSector'],
-                                'created_at' => Carbon::now('America/La_Paz')->toDateTimeString(),
-                                'updated_at' => $incomingUpdatedAt ?: Carbon::now('America/La_Paz')->toDateTimeString()
-                            ];
                         }
                     }
-                }
 
-                if ($is_full_sync && count($data) > 0) {
-                    foreach ($existing as $key => $e) {
-                        if (!isset($incomingKeys[$key])) {
-                            $toDelete[] = ['codigo' => $e->codigoDocumentoSector, 'codigoActividad' => $e->codigoActividad];
+                    if ($is_full_sync && count($data) > 0) {
+                        foreach ($existing as $key => $e) {
+                            if (!isset($incomingKeys[$key])) {
+                                $toDelete[] = ['codigo' => (string)$e->codigoDocumentoSector, 'codigoActividad' => (string)$e->codigoActividad];
+                            }
                         }
                     }
-                }
 
-                if (!empty($toDelete)) {
-                    foreach($toDelete as $d) { 
-                        FelActivityDocumentSector::where('company_id', $company_id)->where('codigoDocumentoSector', $d['codigo'])->where('codigoActividad', $d['codigoActividad'])->delete(); 
-                        $stats['deleted']++; 
+                    if (!empty($toDelete)) {
+                        $toDelete = array_unique($toDelete, SORT_REGULAR);
+                        foreach($toDelete as $d) { 
+                            FelActivityDocumentSector::where('company_id', $company_id)
+                                ->where('codigoDocumentoSector', $d['codigo'])
+                                ->where('codigoActividad', $d['codigoActividad'])
+                                ->delete(); 
+                            $stats['deleted']++; 
+                        }
                     }
-                }
-                if (!empty($toInsert)) { foreach (array_chunk($toInsert, 500) as $chunk) { FelActivityDocumentSector::insert($chunk); } $stats['upserted'] += count($toInsert); }
-                foreach ($toUpdate as $up) { FelActivityDocumentSector::where('id', $up['id'])->update(['actividad' => $up['actividad'], 'documentoSector' => $up['documentoSector'], 'tipoDocumentoSector' => $up['tipoDocumentoSector'], 'updated_at' => $up['updated_at']]); $stats['upserted']++; }
-
-
-            } else {
-                // Fallback for smaller parametrics
-                $incomingKeys = [];
-                foreach ($data as $item) {
-                    $key = '';
-                    if ($type === TypeParametrics::TIPOS_DOCUMENTO_SECTOR) {
-                        $key = $item['codigoDocumentSector'] . '_' . $item['codigoSucursal'];
-                    } else {
-                        $key = $item['codigo'];
+                    if (!empty($toInsert)) { 
+                        foreach (array_chunk($toInsert, 500) as $chunk) { 
+                            FelActivityDocumentSector::insert($chunk); 
+                        } 
+                        $stats['upserted'] += count($toInsert); 
                     }
-                    $incomingKeys[$key] = true;
-
-                    $result = static::createOrUpdate($type, $item, $company_id);
-                    if (isset($result['action'])) {
-                        if ($result['action'] == 'deleted') { $stats['deleted']++; } else { $stats['upserted']++; }
-                    }
-                    if (isset($result['unlinked'])) { $stats['unlinked'] += $result['unlinked']; }
-                }
-
-                if ($is_full_sync && count($data) > 0) {
-                    $existing = [];
-                    switch ($type) {
-                        case TypeParametrics::MOTIVO_ANULACION: $existing = RevocationReason::get(); break;
-                        case TypeParametrics::PAISES: $existing = Country::get(); break;
-                        case TypeParametrics::TIPOS_DOCUMENTO_IDENTIDAD: $existing = IdentityDocumentType::get(); break;
-                        case TypeParametrics::METODOS_DE_PAGO: $existing = PaymentMethod::get(); break;
-                        case TypeParametrics::MONEDAS: $existing = Currency::get(); break;
-                        case TypeParametrics::UNIDADES: $existing = Unit::get(); break;
-                        case TypeParametrics::TIPOS_HABITACION: $existing = FelRoomType::get(); break;
-                        case TypeParametrics::TIPOS_DOCUMENTO_SECTOR: $existing = SectorDocumentTypes::where('company_id', $company_id)->get(); break;
+                    if (!empty($toUpdate)) {
+                        $stats['upserted'] += static::batchUpdate(FelActivityDocumentSector::class, $toUpdate, ['actividad', 'documentoSector', 'tipoDocumentoSector', 'updated_at']);
                     }
 
-                    foreach ($existing as $e) {
+                } else {
+                    // Fallback for smaller parametrics
+                    $incomingKeys = [];
+                    foreach ($data as $item) {
                         $key = '';
-                        $itemData = ['isActive' => false];
                         if ($type === TypeParametrics::TIPOS_DOCUMENTO_SECTOR) {
-                            $key = $e->codigo . '_' . $e->codigoSucursal;
-                            $itemData['codigoDocumentSector'] = $e->codigo;
-                            $itemData['codigoSucursal'] = $e->codigoSucursal;
+                            $key = $item['codigoDocumentSector'] . '_' . $item['codigoSucursal'];
                         } else {
-                            $key = $e->codigo;
-                            $itemData['codigo'] = $e->codigo;
+                            $key = $item['codigo'];
+                        }
+                        $incomingKeys[$key] = true;
+
+                        $result = static::createOrUpdate($type, $item, $company_id);
+                        if (isset($result['action'])) {
+                            if ($result['action'] == 'deleted') { $stats['deleted']++; } else { $stats['upserted']++; }
+                        }
+                        if (isset($result['unlinked'])) { $stats['unlinked'] += $result['unlinked']; }
+                    }
+
+                    if ($is_full_sync && count($data) > 0) {
+                        $existing = [];
+                        switch ($type) {
+                            case TypeParametrics::MOTIVO_ANULACION: $existing = RevocationReason::get(); break;
+                            case TypeParametrics::PAISES: $existing = Country::get(); break;
+                            case TypeParametrics::TIPOS_DOCUMENTO_IDENTIDAD: $existing = IdentityDocumentType::get(); break;
+                            case TypeParametrics::METODOS_DE_PAGO: $existing = PaymentMethod::get(); break;
+                            case TypeParametrics::MONEDAS: $existing = Currency::get(); break;
+                            case TypeParametrics::UNIDADES: $existing = Unit::get(); break;
+                            case TypeParametrics::TIPOS_HABITACION: $existing = FelRoomType::get(); break;
+                            case TypeParametrics::TIPOS_DOCUMENTO_SECTOR: $existing = SectorDocumentTypes::where('company_id', $company_id)->get(); break;
                         }
 
-                        if (!isset($incomingKeys[$key])) {
-                            $result = static::createOrUpdate($type, $itemData, $company_id);
-                            if (isset($result['action']) && $result['action'] == 'deleted') {
-                                $stats['deleted']++;
+                        foreach ($existing as $e) {
+                            $key = '';
+                            $itemData = ['isActive' => false];
+                            if ($type === TypeParametrics::TIPOS_DOCUMENTO_SECTOR) {
+                                $key = $e->codigo . '_' . $e->codigoSucursal;
+                                $itemData['codigoDocumentSector'] = $e->codigo;
+                                $itemData['codigoSucursal'] = $e->codigoSucursal;
+                            } else {
+                                $key = $e->codigo;
+                                $itemData['codigo'] = $e->codigo;
                             }
-                            if (isset($result['unlinked'])) {
-                                $stats['unlinked'] += $result['unlinked'];
+
+                            if (!isset($incomingKeys[$key])) {
+                                $result = static::createOrUpdate($type, $itemData, $company_id);
+                                if (isset($result['action']) && $result['action'] == 'deleted') {
+                                    $stats['deleted']++;
+                                }
+                                if (isset($result['unlinked'])) {
+                                    $stats['unlinked'] += $result['unlinked'];
+                                }
                             }
                         }
                     }
-                }            }
-        } catch (ClientFelException $ex) {
-            \Log::debug("Error to save parametric ". $ex->getMessage());
+                }
+            });
+        } catch (\Exception $ex) {
+            \Log::error("Error to save parametric [$type]: " . $ex->getMessage());
         }
         
         \EmizorIpx\ClientFel\Models\BitacoraLog::register(
