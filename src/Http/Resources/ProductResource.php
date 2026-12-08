@@ -19,7 +19,7 @@ class ProductResource extends JsonResource
     {
         $additional_data = [];
 
-        if (isset($this->additional_data) && $request->get('slim_fel') !== 'true') {
+        if (isset($this->additional_data)) {
 
             foreach ($this->additional_data as $key => $value) {
                 $additional_data[$key] = $value;

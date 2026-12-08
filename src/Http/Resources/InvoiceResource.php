@@ -102,7 +102,7 @@ class InvoiceResource extends JsonResource
                 "codigo_pos" => (string)$this->codigoPuntoVenta,
                 "numeroTarjeta" => (int) $this->numeroTarjeta,
                 "urlSin" => (string) $this->urlSin,
-                "otrosDatos" => $isSlim ? "" : json_encode($this->otrosDatos),
+                "otrosDatos" => ($isSlim && $this->type_document_sector_id != TypeDocumentSector::EXPORTACION_MINERALES) ? "" : json_encode($this->otrosDatos),
                 "descuentoAdicional" => (string)$this->descuentoAdicional ?? null,
                 "codigoExcepcion" => (string)$this->codigoExcepcion ?? null,
                 "cafc" => (string)$this->cafc ?? null,
