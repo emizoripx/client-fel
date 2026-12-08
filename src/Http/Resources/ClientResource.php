@@ -17,7 +17,7 @@ class ClientResource extends JsonResource
      */
     public function toArray($request)
     {
-        return [
+        $data = [
             "id" => $this->id,
             "id_origin" => $this->encodePrimaryKey($this->id_origin),
             "company_id" => $this->company_id,
@@ -26,9 +26,14 @@ class ClientResource extends JsonResource
             "complement" => $this->complement,
             "codigoExcepcion" => $this->codigoExcepcion,
             "business_name" => $this->business_name,
-            "deleted_at" => $this->deleted_at,
-            "created_at" => $this->created_at,
-            "updated_at" => $this->updated_at,
         ];
+
+        if ($request->get('slim_fel') !== 'true') {
+            $data["deleted_at"] = $this->deleted_at;
+            $data["created_at"] = $this->created_at;
+            $data["updated_at"] = $this->updated_at;
+        }
+
+        return $data;
     }
 }

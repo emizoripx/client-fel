@@ -23,9 +23,10 @@ class InvoiceResource extends JsonResource
     public function toArray($request)
     {
         try {
+            $isSlim = $request->get('slim_fel') === 'true';
             $invoice_info = [];
             
-            if ( isset(request()->pos_info)  &&  request()->pos_info == 'true' ) {
+            if (!$isSlim && isset(request()->pos_info) && request()->pos_info == 'true') {
                 try {
                     $number_literal = to_word((float)($this->montoTotal - $this->montoGiftCard), 2, 1);
                 } catch (Throwable $ex) {
@@ -101,14 +102,14 @@ class InvoiceResource extends JsonResource
                 "codigo_pos" => (string)$this->codigoPuntoVenta,
                 "numeroTarjeta" => (int) $this->numeroTarjeta,
                 "urlSin" => (string) $this->urlSin,
-                "otrosDatos" => json_encode($this->otrosDatos),
+                "otrosDatos" => $isSlim ? "" : json_encode($this->otrosDatos),
                 "descuentoAdicional" => (string)$this->descuentoAdicional ?? null,
                 "codigoExcepcion" => (string)$this->codigoExcepcion ?? null,
                 "cafc" => (string)$this->cafc ?? null,
                 "extras" => $this->getExtras(),
                 "typeDocument" => $this->typeDocument,
                 "sector_document_type_id" => $this->type_document_sector_id ?? null,
-                "invoiceInfo" => $invoice_info
+                "invoiceInfo" => $isSlim ? (object)[] : $invoice_info
             ];
 
 
